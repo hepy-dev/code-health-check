@@ -150,6 +150,12 @@ HEALTH_COMMIT_RE = re.compile(
     r"(?:^(?!feat\b)[a-z]+\(health\)!?\s*[:：]|^\(health\)(?:\s+|[:：])|(?:\[health\]|【health】))",
     re.IGNORECASE,
 )
+LEDGER_DATE_RE = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
+LEDGER_HEADING_RE = re.compile(r"^#{2,3}\s+(.+)$")
+LEDGER_BULLET_RE = re.compile(r"^\s*[-*+]\s+")
+LEDGER_EXEMPT_TITLE_RE = re.compile(r"豁免|暂不动|暂不拆")
+LEDGER_ENTRY_TITLE_RE = re.compile(r"历次|记录|历史|快照")
+MAX_LEDGER_BYTES = 2 * 1024 * 1024
 COOLDOWN_PROD_COMMITS = 5
 
 TOKEN_PART_RE = re.compile(r"[A-Za-z0-9_-]+")
@@ -280,6 +286,65 @@ def has_code_health_ledger(root):
         and os.path.isfile(p)
         and not is_under_forbidden(os.path.realpath(p))
     )
+
+
+def _extract_valid_date(line):
+    m = LEDGER_DATE_RE.search(line)
+    if not m:
+        return None
+    date_str = m.group(1)
+    month = int(date_str[5:7])
+    day = int(date_str[8:10])
+    if 1 <= month <= 12 and 1 <= day <= 31:
+        return date_str
+    return None
+
+
+def read_latest_ledger_date(root):
+    """Extract only the latest YYYY-MM-DD record date from CODE_HEALTH.md for cooldown math.
+
+    Intentionally ignores status labels/summaries to preserve anti-anchoring.
+    """
+    if not has_code_health_ledger(root):
+        return None
+    p = os.path.join(root, "CODE_HEALTH.md")
+    try:
+        if os.path.getsize(p) > MAX_LEDGER_BYTES:
+            return None
+        with open(p, "r", encoding="utf-8", errors="replace") as fh:
+            raw = fh.read()
+    except OSError:
+        return None
+
+    section = "none"
+    entry_dates = []
+    fallback_dates = []
+    for line in raw.splitlines():
+        hm = LEDGER_HEADING_RE.match(line.strip())
+        if hm:
+            title = hm.group(1).strip()
+            if LEDGER_EXEMPT_TITLE_RE.search(title):
+                section = "exemptions"
+            elif LEDGER_ENTRY_TITLE_RE.search(title):
+                section = "entries"
+            else:
+                section = "none"
+            continue
+        if not LEDGER_BULLET_RE.match(line):
+            continue
+        dt = _extract_valid_date(line)
+        if not dt:
+            continue
+        if section == "entries":
+            entry_dates.append(dt)
+        elif section != "exemptions":
+            fallback_dates.append(dt)
+
+    if entry_dates:
+        return max(entry_dates)
+    if fallback_dates:
+        return max(fallback_dates)
+    return None
 
 
 def _parse_git_log_records(raw):
@@ -954,6 +1019,7 @@ def analyze_git_section(root, recent_n, prod_line_map):
     latest_health = None
     commits_since_health_total = 0
     commits_since_health_prod = 0
+    commit_flags = []
     seen_non_health_prod = False
     tail_health_streak = 0
 
@@ -987,6 +1053,8 @@ def analyze_git_section(root, recent_n, prod_line_map):
                 elif os.path.splitext(rf)[1].lower() not in CSS_EXTS:
                     has_prod = True
 
+        commit_flags.append((dt, is_health, has_prod))
+
         if not seen_non_health_prod:
             if is_health:
                 tail_health_streak += 1
@@ -1006,7 +1074,48 @@ def analyze_git_section(root, recent_n, prod_line_map):
                 if has_test:
                     recent_commits_with_both += 1
 
-    if latest_health is not None:
+    ledger_date = read_latest_ledger_date(root)
+    use_ledger_anchor = bool(
+        ledger_date and (latest_health is None or ledger_date > latest_health[2])
+    )
+    if use_ledger_anchor:
+        upper_bound = latest_health[0] if latest_health is not None else len(commit_flags)
+        commits_since_health_total = sum(
+            1 for dt, is_h, _ in commit_flags[:upper_bound] if not is_h and dt > ledger_date
+        )
+        commits_since_health_prod = sum(
+            1
+            for dt, is_h, has_p in commit_flags[:upper_bound]
+            if not is_h and has_p and dt > ledger_date
+        )
+
+    if use_ledger_anchor:
+        if latest_health is not None:
+            _, lh_hash, lh_date, _ = latest_health
+            print(
+                f"上次体检记录 (台账 CODE_HEALTH.md): {ledger_date}"
+                f"（晚于最近 health 提交 {lh_date} {lh_hash}） | "
+                f"其后新增业务提交: {commits_since_health_prod} 次 (总提交 {commits_since_health_total} 次) | "
+                f"历史 health 提交共 {health_commit_count} 次 (已从热点统计中剔除)"
+            )
+        else:
+            print(
+                f"上次体检记录 (台账 CODE_HEALTH.md): {ledger_date}（暂无 health 提交） | "
+                f"其后新增业务提交: {commits_since_health_prod} 次 (总提交 {commits_since_health_total} 次)"
+            )
+        if tail_health_streak >= 2:
+            print(
+                f"[冷却期预警] 已连续 {tail_health_streak} 次体检/整改提交且期间无新增业务代码"
+                f"（冷却阈值 >= {COOLDOWN_PROD_COMMITS} 次新增业务提交）；"
+                "建议直接停手封口，禁止继续循环全仓体检。"
+            )
+        elif commits_since_health_prod < COOLDOWN_PROD_COMMITS:
+            print(
+                f"[冷却期提示] 距上次体检仅新增 {commits_since_health_prod} 次业务提交"
+                f"（建议 >= {COOLDOWN_PROD_COMMITS} 次后再常规体检）；"
+                "若非定点复核刚改高风险 diff，建议暂停全仓体检。"
+            )
+    elif latest_health is not None:
         _, lh_hash, lh_date, lh_subj = latest_health
         subj_preview = lh_subj if len(lh_subj) <= 60 else lh_subj[:57] + "..."
         print(
