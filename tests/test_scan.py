@@ -583,6 +583,165 @@ class TestScan(unittest.TestCase):
             self.assertNotIn("[冷却期预警]", out_clear)
             self.assertNotIn("[冷却期提示]", out_clear)
 
+    def test_read_latest_ledger_date_ignores_exemptions_invalid_and_symlinks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.assertIsNone(scan.read_latest_ledger_date(str(root)))
+
+            target = root / "OTHER.md"
+            target.write_text("## 历次记录\n- **2026-12-20** | `整体健康`\n", encoding="utf-8")
+            os.symlink(target, root / "CODE_HEALTH.md")
+            self.assertIsNone(scan.read_latest_ledger_date(str(root)))
+            os.unlink(root / "CODE_HEALTH.md")
+
+            (root / "CODE_HEALTH.md").write_text(
+                "\n".join(
+                    [
+                        "# 代码体检台账",
+                        "",
+                        "## 已豁免 / 暂不动清单",
+                        "- `legacy.ts`：2026-12-30 复核时再评估",
+                        "",
+                        "## 历次记录",
+                        "- **2026-12-10** | `增量健康` | 落地：无 | 延后：无",
+                        "- **2026-12-12** | `整体稳但有局部积重` | 落地：修边界 | 延后：无",
+                        "- **2026-13-40** | invalid date should be ignored",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(scan.read_latest_ledger_date(str(root)), "2026-12-12")
+
+            (root / "CODE_HEALTH.md").write_text(
+                "# 代码体检台账\n\n## 已豁免 / 暂不动清单\n- `legacy.ts`：2026-12-30 复核\n",
+                encoding="utf-8",
+            )
+            self.assertIsNone(scan.read_latest_ledger_date(str(root)))
+
+            (root / "CODE_HEALTH.md").write_text(
+                "# 代码体检台账\n\n## 备注\n- 2026-11-15 baseline snapshot\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(scan.read_latest_ledger_date(str(root)), "2026-11-15")
+
+    def test_ledger_date_anchors_cooldown_when_missing_or_newer_than_health_commit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base_env = {
+                **os.environ,
+                "GIT_AUTHOR_NAME": "Tester",
+                "GIT_AUTHOR_EMAIL": "tester@example.com",
+                "GIT_COMMITTER_NAME": "Tester",
+                "GIT_COMMITTER_EMAIL": "tester@example.com",
+            }
+
+            def git(*args, commit_date=None):
+                env = dict(base_env)
+                if commit_date:
+                    stamp = f"{commit_date}T12:00:00+0000"
+                    env["GIT_AUTHOR_DATE"] = stamp
+                    env["GIT_COMMITTER_DATE"] = stamp
+                res = subprocess.run(
+                    ["git", "-C", str(root), *args],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    check=False,
+                )
+                self.assertEqual(res.returncode, 0, f"git {args} failed: {res.stderr}")
+                return res
+
+            def commit_file(rel, content, message, commit_date):
+                p = root / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(content, encoding="utf-8")
+                git("add", rel)
+                git("commit", "-m", message, commit_date=commit_date)
+
+            def run_scan():
+                proc = subprocess.run(
+                    [sys.executable, str(SCRIPTS_DIR / "scan.py"), str(root)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                return proc.stdout
+
+            git("init")
+
+            # Case 1: No (health) commits yet, only CODE_HEALTH.md ledger date
+            commit_file("src/app.py", "X = 1\n", "feat: initial app", "2026-12-08")
+            commit_file(
+                "CODE_HEALTH.md",
+                "\n".join(
+                    [
+                        "# 代码体检台账",
+                        "",
+                        "## 已豁免 / 暂不动清单",
+                        "- `legacy.py`：2026-12-31 前暂不动",
+                        "",
+                        "## 历次记录",
+                        "- **2026-12-10** | `整体健康` | 落地：无 | 延后：无",
+                    ]
+                )
+                + "\n",
+                "docs: record baseline ledger",
+                "2026-12-10",
+            )
+            commit_file("src/app.py", "X = 2\n", "feat: same day tweak", "2026-12-10")
+            commit_file("src/app.py", "X = 3\n", "feat: next day change", "2026-12-11")
+            commit_file("README.md", "# Demo\n", "docs: add readme", "2026-12-12")
+
+            out_no_health = run_scan()
+            self.assertIn(
+                "上次体检记录 (台账 CODE_HEALTH.md): 2026-12-10（暂无 health 提交）",
+                out_no_health,
+            )
+            self.assertIn("其后新增业务提交: 1 次 (总提交 2 次)", out_no_health)
+            self.assertIn("[冷却期提示] 距上次体检仅新增 1 次业务提交", out_no_health)
+            self.assertNotIn("[冷却期预警]", out_no_health)
+
+            # Case 2: Ledger date is newer than the latest (health) commit
+            commit_file("src/app.py", "X = 4\n", "fix(health): cleanup", "2026-12-13")
+            commit_file("src/app.py", "X = 5\n", "feat: pre-ledger prod", "2026-12-14")
+            commit_file(
+                "CODE_HEALTH.md",
+                "\n".join(
+                    [
+                        "# 代码体检台账",
+                        "",
+                        "## 历次记录",
+                        "- **2026-12-15** | `增量健康` | 落地：无 | 延后：无",
+                        "- **2026-12-10** | `整体健康` | 落地：无 | 延后：无",
+                    ]
+                )
+                + "\n",
+                "docs: update ledger without health tag",
+                "2026-12-15",
+            )
+            commit_file("src/app.py", "X = 6\n", "feat: post-ledger 1", "2026-12-16")
+            commit_file("src/app.py", "X = 7\n", "feat: post-ledger 2", "2026-12-17")
+
+            out_newer_ledger = run_scan()
+            self.assertIn(
+                "上次体检记录 (台账 CODE_HEALTH.md): 2026-12-15（晚于最近 health 提交 2026-12-13",
+                out_newer_ledger,
+            )
+            self.assertIn("其后新增业务提交: 2 次 (总提交 2 次)", out_newer_ledger)
+            self.assertIn("[冷却期提示] 距上次体检仅新增 2 次业务提交", out_newer_ledger)
+
+            # Reaching COOLDOWN_PROD_COMMITS after ledger date clears cooldown prompt
+            for offset, day in enumerate(("2026-12-18", "2026-12-19", "2026-12-20"), start=3):
+                commit_file(
+                    "src/app.py", f"X = {5 + offset}\n", f"feat: post-ledger {offset}", day
+                )
+            out_cleared = run_scan()
+            self.assertIn(f"其后新增业务提交: {scan.COOLDOWN_PROD_COMMITS} 次", out_cleared)
+            self.assertNotIn("[冷却期提示]", out_cleared)
+            self.assertNotIn("[冷却期预警]", out_cleared)
+
 
 if __name__ == "__main__":
     unittest.main()
