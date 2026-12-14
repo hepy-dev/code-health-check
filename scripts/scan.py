@@ -3,6 +3,7 @@
 
 import argparse
 import collections
+import datetime
 import json
 import os
 import re
@@ -99,6 +100,7 @@ LOGIC_CODE_EXTS = {
     ".cs",
     ".rb",
     ".php",
+    ".dart",
     ".vue",
     ".svelte",
     ".sql",
@@ -153,8 +155,14 @@ HEALTH_COMMIT_RE = re.compile(
 LEDGER_DATE_RE = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
 LEDGER_HEADING_RE = re.compile(r"^#{2,3}\s+(.+)$")
 LEDGER_BULLET_RE = re.compile(r"^\s*[-*+]\s+")
-LEDGER_EXEMPT_TITLE_RE = re.compile(r"豁免|暂不动|暂不拆")
-LEDGER_ENTRY_TITLE_RE = re.compile(r"历次|记录|历史|快照")
+LEDGER_EXEMPT_TITLE_RE = re.compile(
+    r"豁免|暂不动|暂不拆|\b(?:exempt(?:ion)?s?|deferred|ignored)\b",
+    re.IGNORECASE,
+)
+LEDGER_ENTRY_TITLE_RE = re.compile(
+    r"历次|记录|历史|快照|\b(?:history|records?|entries|log|snapshots?)\b",
+    re.IGNORECASE,
+)
 MAX_LEDGER_BYTES = 2 * 1024 * 1024
 COOLDOWN_PROD_COMMITS = 5
 
@@ -162,7 +170,8 @@ TOKEN_PART_RE = re.compile(r"[A-Za-z0-9_-]+")
 TOKEN_DOTTED_RE = re.compile(r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+")
 
 ORPHAN_SKIP_TOP_DIRS = {"scripts", "bin", "cmd", "migrations", "alembic"}
-ORPHAN_SKIP_EXTS = {".go"}
+ORPHAN_SKIP_EXTS = {".go", ".swift"}
+TEST_SUFFIX_EXTS = {".swift", ".java", ".kt", ".cs"}
 MAX_CODE_FILE_BYTES = 1024 * 1024
 ENTRY_STEMS = {
     "index",
@@ -236,16 +245,24 @@ def is_under_forbidden(path_str):
 
 
 def is_test_file(rel_path, filename):
-    norm = "/" + rel_path.replace(os.sep, "/")
+    norm_low = ("/" + rel_path.replace(os.sep, "/")).lower()
+    stem, ext = os.path.splitext(filename)
+    ext_low = ext.lower()
     return (
         ".test." in filename
         or ".spec." in filename
         or "_test." in filename
+        or "_spec." in filename
         or filename.startswith("test_")
-        or "/tests/" in norm
-        or "/__tests__/" in norm
-        or "/test/" in norm
-        or "/spec/" in norm
+        or (
+            ext_low in TEST_SUFFIX_EXTS
+            and len(stem) > 4
+            and (stem.endswith("Test") or stem.endswith("Tests"))
+        )
+        or "/tests/" in norm_low
+        or "/__tests__/" in norm_low
+        or "/test/" in norm_low
+        or "/spec/" in norm_low
     )
 
 
@@ -293,11 +310,11 @@ def _extract_valid_date(line):
     if not m:
         return None
     date_str = m.group(1)
-    month = int(date_str[5:7])
-    day = int(date_str[8:10])
-    if 1 <= month <= 12 and 1 <= day <= 31:
-        return date_str
-    return None
+    try:
+        datetime.date.fromisoformat(date_str)
+    except ValueError:
+        return None
+    return date_str
 
 
 def read_latest_ledger_date(root):
@@ -393,14 +410,59 @@ def _read_text(path):
         return None
 
 
+def _extract_toml_array_strings(section_text, key):
+    m = re.search(rf"(?m)^{re.escape(key)}\s*=\s*\[", section_text)
+    if not m:
+        return None
+    items = []
+    i = m.end()
+    n = len(section_text)
+    depth = 1
+    while i < n and depth > 0:
+        ch = section_text[i]
+        if ch == "#":
+            nl = section_text.find("\n", i)
+            i = n if nl == -1 else nl + 1
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+            triple = section_text[i : i + 3] == quote * 3
+            delim = quote * 3 if triple else quote
+            i += len(delim)
+            start = i
+            while i < n:
+                if quote == '"' and section_text[i] == "\\":
+                    i += 2
+                    continue
+                if section_text.startswith(delim, i):
+                    if depth == 1:
+                        items.append(section_text[start:i])
+                    i += len(delim)
+                    break
+                i += 1
+            continue
+        if ch == "[":
+            depth += 1
+        elif ch == "]":
+            depth -= 1
+        i += 1
+    return items
+
+
 def _parse_pyproject_deps(raw):
     if tomllib is not None:
         try:
             data = tomllib.loads(raw)
         except Exception:
             data = {}
-        proj = data.get("project") or {}
-        poetry = (data.get("tool") or {}).get("poetry") or {}
+        if not isinstance(data, dict):
+            return 0, False
+        proj = data.get("project")
+        proj = proj if isinstance(proj, dict) else {}
+        tool = data.get("tool")
+        tool = tool if isinstance(tool, dict) else {}
+        poetry = tool.get("poetry")
+        poetry = poetry if isinstance(poetry, dict) else {}
         has_section = isinstance(proj.get("dependencies"), list) or isinstance(
             poetry.get("dependencies"), dict
         )
@@ -411,15 +473,15 @@ def _parse_pyproject_deps(raw):
             count += sum(1 for k in poetry["dependencies"] if str(k).lower() != "python")
         return count, has_section
 
-    # Regex fallback for Python < 3.11
+    # Regex/scanner fallback for Python < 3.11
     has_section = False
     count = 0
     proj_m = re.search(r"(?ms)^\[project\]\s*(.*?)(?=^\[|\Z)", raw)
     if proj_m:
-        deps_m = re.search(r"(?ms)^dependencies\s*=\s*\[(.*?)\]", proj_m.group(1))
-        if deps_m:
+        deps_items = _extract_toml_array_strings(proj_m.group(1), "dependencies")
+        if deps_items is not None:
             has_section = True
-            count += len(re.findall(r"""["'][^"']+["']""", deps_m.group(1)))
+            count += len(deps_items)
     poetry_m = re.search(r"(?ms)^\[tool\.poetry\.dependencies\]\s*(.*?)(?=^\[|\Z)", raw)
     if poetry_m:
         has_section = True
@@ -922,12 +984,10 @@ def print_size_section(root, metrics, dep_parts):
         print(f"  {n:6d}  {rel}{tag}")
 
 
-def analyze_git_section(root, recent_n, prod_line_map):
-    print("\n[2] Git 修改热点")
+def _collect_git_stats(root, recent_n, prod_line_map):
     is_git_out, _ = run_git(root, ["rev-parse", "--is-inside-work-tree"])
     if not is_git_out or is_git_out.strip() != "true":
-        print("非 Git 仓库，跳过 Git 提交与热点统计。")
-        return False, 0, 0, 0
+        return {"is_git": False}
 
     git_top, _ = run_git(root, ["rev-parse", "--show-toplevel"])
     git_prefix = ""
@@ -944,7 +1004,6 @@ def analyze_git_section(root, recent_n, prod_line_map):
             return p[len(git_prefix):]
         return p
 
-    live_prod_set = set(prod_line_map.keys())
     log_raw, e_log = run_git(
         root,
         [
@@ -958,6 +1017,7 @@ def analyze_git_section(root, recent_n, prod_line_map):
         ],
     )
     truncated_by_timeout = False
+    timeout_note = None
     if e_log == "timeout":
         fallback_n = max(recent_n, 200)
         log_raw, e_fallback = run_git(
@@ -976,9 +1036,11 @@ def analyze_git_section(root, recent_n, prod_line_map):
         )
         truncated_by_timeout = True
         if e_fallback == "timeout":
-            print("  (提示: git log 超时，以下部分统计可能不完整)")
+            timeout_note = "  (提示: git log 超时，以下部分统计可能不完整)"
+        elif e_fallback is not None:
+            timeout_note = "  (提示: git log 降级重试失败，以下部分统计可能不完整)"
         else:
-            print(f"  (提示: 全历史 git log 超时，已退化为仅统计最近 {fallback_n} 次提交)")
+            timeout_note = f"  (提示: 全历史 git log 超时，已退化为仅统计最近 {fallback_n} 次提交)"
 
     records = _parse_git_log_records(log_raw)
     if not records and not truncated_by_timeout:
@@ -986,18 +1048,15 @@ def analyze_git_section(root, recent_n, prod_line_map):
             root, ["log", "-n", "1", "--format=%ad", "--date=short", "--", "."]
         )
         if e_any == "timeout":
-            print("  (提示: git log 超时，以下部分统计可能不完整)")
+            empty_reason = "timeout"
         elif any_dates and any_dates.strip():
-            print("Git 仓库仅有合并提交（无非 merge 提交记录）。")
+            empty_reason = "merges_only"
         else:
-            print("Git 仓库暂无提交记录。")
-        return True, 0, 0, 0
+            empty_reason = "no_commits"
+        return {"is_git": True, "empty_reason": empty_reason}
 
+    live_prod_set = set(prod_line_map.keys())
     dates = [dt for _, dt, _, _ in records if dt]
-    if dates:
-        scope_note = " (受超时限制仅含近期)" if truncated_by_timeout else ""
-        print(f"提交总数 (不含 merge){scope_note}: {len(dates)} | 时间跨度: {dates[-1]} .. {dates[0]}")
-
     prefixes = collections.Counter()
     for _, _, s, _ in records:
         if ":" in s:
@@ -1005,9 +1064,6 @@ def analyze_git_section(root, recent_n, prod_line_map):
             prefixes[p if len(p) <= 12 and p.isalpha() else "other"] += 1
         elif s:
             prefixes["other"] += 1
-    if prefixes:
-        prefix_str = ", ".join(f"{k}={v}" for k, v in prefixes.most_common(8))
-        print(f"提交类型分布 Top 8: {prefix_str}")
 
     all_churn = collections.Counter()
     recent_prod_churn = collections.Counter()
@@ -1089,72 +1145,8 @@ def analyze_git_section(root, recent_n, prod_line_map):
             if not is_h and has_p and dt > ledger_date
         )
 
-    if use_ledger_anchor:
-        if latest_health is not None:
-            _, lh_hash, lh_date, _ = latest_health
-            print(
-                f"上次体检记录 (台账 CODE_HEALTH.md): {ledger_date}"
-                f"（晚于最近 health 提交 {lh_date} {lh_hash}） | "
-                f"其后新增业务提交: {commits_since_health_prod} 次 (总提交 {commits_since_health_total} 次) | "
-                f"历史 health 提交共 {health_commit_count} 次 (已从热点统计中剔除)"
-            )
-        else:
-            print(
-                f"上次体检记录 (台账 CODE_HEALTH.md): {ledger_date}（暂无 health 提交） | "
-                f"其后新增业务提交: {commits_since_health_prod} 次 (总提交 {commits_since_health_total} 次)"
-            )
-        if tail_health_streak >= 2:
-            print(
-                f"[冷却期预警] 已连续 {tail_health_streak} 次体检/整改提交且期间无新增业务代码"
-                f"（冷却阈值 >= {COOLDOWN_PROD_COMMITS} 次新增业务提交）；"
-                "建议直接停手封口，禁止继续循环全仓体检。"
-            )
-        elif commits_since_health_prod < COOLDOWN_PROD_COMMITS:
-            print(
-                f"[冷却期提示] 距上次体检仅新增 {commits_since_health_prod} 次业务提交"
-                f"（建议 >= {COOLDOWN_PROD_COMMITS} 次后再常规体检）；"
-                "若非定点复核刚改高风险 diff，建议暂停全仓体检。"
-            )
-    elif latest_health is not None:
-        _, lh_hash, lh_date, lh_subj = latest_health
-        subj_preview = lh_subj if len(lh_subj) <= 60 else lh_subj[:57] + "..."
-        print(
-            f'上次体检记录 (health): {lh_date} {lh_hash} "{subj_preview}" | '
-            f"其后新增业务提交: {commits_since_health_prod} 次 (总提交 {commits_since_health_total} 次) | "
-            f"历史 health 提交共 {health_commit_count} 次 (已从热点统计中剔除)"
-        )
-        if tail_health_streak >= 2:
-            print(
-                f"[冷却期预警] 已连续 {tail_health_streak} 次体检/整改提交且期间无新增业务代码"
-                f"（冷却阈值 >= {COOLDOWN_PROD_COMMITS} 次新增业务提交）；"
-                "建议直接停手封口，禁止继续循环全仓体检。"
-            )
-        elif commits_since_health_prod < COOLDOWN_PROD_COMMITS:
-            print(
-                f"[冷却期提示] 距上次体检仅新增 {commits_since_health_prod} 次业务提交"
-                f"（建议 >= {COOLDOWN_PROD_COMMITS} 次后再常规体检）；"
-                "若非定点复核刚改高风险 diff，建议暂停全仓体检。"
-            )
-    else:
-        print("上次体检记录 (health): 暂无带 (health)/[health] 标记的提交")
-
-    excl_note = " (不含 health 提交)" if health_commit_count > 0 else ""
-    print(f"全历史修改频次 Top 10 现存业务文件{excl_note}:")
     top10_all = all_churn.most_common(10)
-    if top10_all:
-        for f, c in top10_all:
-            print(f"  {c:4d}x  {f}")
-    else:
-        print("  无非 health 业务修改记录。")
-
-    print(f"最近 {recent_n} 次提交修改频次 Top 10 现存业务文件{excl_note}:")
     top10_recent = recent_prod_churn.most_common(10)
-    if top10_recent:
-        for f, c in top10_recent:
-            print(f"  {c:4d}x  {f}")
-    else:
-        print("  无非 health 业务修改记录。")
-
     top10_all_set = {f for f, _ in top10_all}
     hotspots = []
     for rel, lines in prod_line_map.items():
@@ -1164,21 +1156,156 @@ def analyze_git_section(root, recent_n, prod_line_map):
             if (rel in top10_all_set and ac >= 5) or rc >= 3:
                 hotspots.append((lines, ac, rc, recent_health_churn.get(rel, 0), rel))
     hotspots.sort(key=lambda x: (x[2], x[1], x[0]), reverse=True)
+
+    return {
+        "is_git": True,
+        "empty_reason": None,
+        "truncated_by_timeout": truncated_by_timeout,
+        "timeout_note": timeout_note,
+        "records": records,
+        "dates": dates,
+        "prefixes": prefixes,
+        "health_commit_count": health_commit_count,
+        "latest_health": latest_health,
+        "ledger_date": ledger_date,
+        "use_ledger_anchor": use_ledger_anchor,
+        "commits_since_health_total": commits_since_health_total,
+        "commits_since_health_prod": commits_since_health_prod,
+        "tail_health_streak": tail_health_streak,
+        "top10_all": top10_all,
+        "top10_recent": top10_recent,
+        "hotspots": hotspots,
+        "recent_commits_with_prod": recent_commits_with_prod,
+        "recent_commits_with_both": recent_commits_with_both,
+        "recent_health_commits": recent_health_commits,
+    }
+
+
+def _print_cooldown_notice(tail_health_streak, commits_since_health_prod):
+    if tail_health_streak >= 2:
+        print(
+            f"[冷却期预警] 已连续 {tail_health_streak} 次体检/整改提交且期间无新增业务代码"
+            f"（冷却阈值 >= {COOLDOWN_PROD_COMMITS} 次新增业务提交）；"
+            "建议直接停手封口，禁止继续循环全仓体检。"
+        )
+    elif commits_since_health_prod < COOLDOWN_PROD_COMMITS:
+        print(
+            f"[冷却期提示] 距上次体检仅新增 {commits_since_health_prod} 次业务提交"
+            f"（建议 >= {COOLDOWN_PROD_COMMITS} 次后再常规体检）；"
+            "若非定点复核刚改高风险 diff，建议暂停全仓体检。"
+        )
+
+
+def _print_git_section(stats, recent_n):
+    print("\n[2] Git 修改热点")
+    if not stats["is_git"]:
+        print("非 Git 仓库，跳过 Git 提交与热点统计。")
+        return
+
+    empty_reason = stats.get("empty_reason")
+    if empty_reason == "timeout":
+        print("  (提示: git log 超时，以下部分统计可能不完整)")
+        return
+    if empty_reason == "merges_only":
+        print("Git 仓库仅有合并提交（无非 merge 提交记录）。")
+        return
+    if empty_reason == "no_commits":
+        print("Git 仓库暂无提交记录。")
+        return
+
+    if stats["timeout_note"]:
+        print(stats["timeout_note"])
+
+    dates = stats["dates"]
+    if dates:
+        scope_note = " (受超时限制仅含近期)" if stats["truncated_by_timeout"] else ""
+        print(
+            f"提交总数 (不含 merge){scope_note}: {len(dates)} | "
+            f"时间跨度: {min(dates)} .. {max(dates)}"
+        )
+
+    prefixes = stats["prefixes"]
+    if prefixes:
+        prefix_str = ", ".join(f"{k}={v}" for k, v in prefixes.most_common(8))
+        print(f"提交类型分布 Top 8: {prefix_str}")
+
+    use_ledger_anchor = stats["use_ledger_anchor"]
+    latest_health = stats["latest_health"]
+    ledger_date = stats["ledger_date"]
+    commits_since_prod = stats["commits_since_health_prod"]
+    commits_since_total = stats["commits_since_health_total"]
+    health_commit_count = stats["health_commit_count"]
+
+    if use_ledger_anchor:
+        if latest_health is not None:
+            _, lh_hash, lh_date, _ = latest_health
+            print(
+                f"上次体检记录 (台账 CODE_HEALTH.md): {ledger_date}"
+                f"（晚于最近 health 提交 {lh_date} {lh_hash}） | "
+                f"其后新增业务提交: {commits_since_prod} 次 (总提交 {commits_since_total} 次) | "
+                f"历史 health 提交共 {health_commit_count} 次 (已从热点统计中剔除)"
+            )
+        else:
+            print(
+                f"上次体检记录 (台账 CODE_HEALTH.md): {ledger_date}（暂无 health 提交） | "
+                f"其后新增业务提交: {commits_since_prod} 次 (总提交 {commits_since_total} 次)"
+            )
+    elif latest_health is not None:
+        _, lh_hash, lh_date, lh_subj = latest_health
+        subj_preview = lh_subj if len(lh_subj) <= 60 else lh_subj[:57] + "..."
+        print(
+            f'上次体检记录 (health): {lh_date} {lh_hash} "{subj_preview}" | '
+            f"其后新增业务提交: {commits_since_prod} 次 (总提交 {commits_since_total} 次) | "
+            f"历史 health 提交共 {health_commit_count} 次 (已从热点统计中剔除)"
+        )
+    else:
+        print("上次体检记录 (health): 暂无带 (health)/[health] 标记的提交")
+
+    if use_ledger_anchor or latest_health is not None:
+        _print_cooldown_notice(stats["tail_health_streak"], commits_since_prod)
+
+    excl_note = " (不含 health 提交)" if health_commit_count > 0 else ""
+    print(f"全历史修改频次 Top 10 现存业务文件{excl_note}:")
+    if stats["top10_all"]:
+        for f, c in stats["top10_all"]:
+            print(f"  {c:4d}x  {f}")
+    else:
+        print("  无非 health 业务修改记录。")
+
+    print(f"最近 {recent_n} 次提交修改频次 Top 10 现存业务文件{excl_note}:")
+    if stats["top10_recent"]:
+        for f, c in stats["top10_recent"]:
+            print(f"  {c:4d}x  {f}")
+    else:
+        print("  无非 health 业务修改记录。")
+
     hotspot_scope = "不含 health 提交; " if health_commit_count > 0 else ""
     print(f"交叉热点预警 ({hotspot_scope}行数>=500 且 进入全历史Top10且>=5次 或 近期修改>=3次):")
-    if hotspots:
-        for lines, ac, rc, rhc, rel in hotspots:
+    if stats["hotspots"]:
+        for lines, ac, rc, rhc, rel in stats["hotspots"]:
             h_note = f" (+近期体检重构 {rhc}x，不计入预警)" if rhc > 0 else ""
             print(f"  {rel}: {lines} lines | 全历史 {ac}x | 近期 {rc}x{h_note}")
     else:
         print("  无命中文件。")
 
+    records = stats["records"]
     if records:
         print("最近 10 条提交:")
         for h, _, subj, _ in records[:10]:
             print(f"  {h} {subj}")
 
-    return True, recent_commits_with_prod, recent_commits_with_both, recent_health_commits
+
+def analyze_git_section(root, recent_n, prod_line_map):
+    stats = _collect_git_stats(root, recent_n, prod_line_map)
+    _print_git_section(stats, recent_n)
+    if not stats["is_git"] or stats.get("empty_reason") is not None:
+        return stats["is_git"], 0, 0, 0
+    return (
+        True,
+        stats["recent_commits_with_prod"],
+        stats["recent_commits_with_both"],
+        stats["recent_health_commits"],
+    )
 
 
 def _find_orphan_candidates(prod_files, prod_doc_freq, test_doc_freq, self_mentioned_stems):
@@ -1228,6 +1355,33 @@ def _find_duplicate_basenames(prod_files):
             dups.append((len(items), items_sorted[0][0], fn_low, items_sorted))
     dups.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
     return dups[:8]
+
+
+def _find_empty_dirs(root, limit=20):
+    empty_dirs = []
+    for sub in COMMON_CODE_ROOTS:
+        base = os.path.join(root, sub)
+        if (
+            not os.path.isdir(base)
+            or os.path.islink(base)
+            or is_under_forbidden(os.path.realpath(base))
+        ):
+            continue
+        for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
+            raw_dirnames = list(dirnames)
+            dirnames[:] = sorted(
+                d
+                for d in dirnames
+                if d not in SKIP_DIRS
+                and not os.path.islink(os.path.join(dirpath, d))
+                and not is_under_forbidden(os.path.realpath(os.path.join(dirpath, d)))
+            )
+            real_files = [fn for fn in filenames if fn != ".DS_Store"]
+            if not raw_dirnames and not real_files:
+                empty_dirs.append(os.path.relpath(dirpath, root).replace(os.sep, "/"))
+                if len(empty_dirs) >= limit:
+                    return empty_dirs
+    return empty_dirs
 
 
 def print_debt_section(root, metrics, has_tailwind_dep):
@@ -1282,24 +1436,7 @@ def print_debt_section(root, metrics, has_tailwind_dep):
     else:
         print("  无跨目录同名业务文件。")
 
-    empty_dirs = []
-    for sub in COMMON_CODE_ROOTS:
-        base = os.path.join(root, sub)
-        if not os.path.isdir(base) or os.path.islink(base):
-            continue
-        for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
-            dirnames[:] = [
-                d
-                for d in dirnames
-                if d not in SKIP_DIRS and not os.path.islink(os.path.join(dirpath, d))
-            ]
-            real_files = [fn for fn in filenames if fn != ".DS_Store"]
-            if not dirnames and not real_files:
-                empty_dirs.append(os.path.relpath(dirpath, root).replace(os.sep, "/"))
-                if len(empty_dirs) >= 20:
-                    break
-        if len(empty_dirs) >= 20:
-            break
+    empty_dirs = _find_empty_dirs(root, limit=20)
 
     print(f"代码根目录下空目录 ({len(empty_dirs)} 个, 上限20):")
     if empty_dirs:

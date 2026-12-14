@@ -31,17 +31,18 @@
 
 [2] Git 修改热点
 提交总数 (不含 merge): 148 | 时间跨度: 2026-08-10 .. 2026-12-13
-上次体检记录 (health): 2026-11-25 (a4f91c2) | 距今新增业务提交: 7 次 (共 9 次)
-交叉热点预警 (行数>=500 且 进入全历史Top10且>=5次 或 近期修改>=3次):
-  src/lib/pipeline-runner.ts (684L, 全历史 14x, 近期 4x)
+上次体检记录 (health): 2026-11-25 a4f91c2 "refactor(health): split runner" | 其后新增业务提交: 7 次 (总提交 9 次) | 历史 health 提交共 2 次 (已从热点统计中剔除)
+交叉热点预警 (不含 health 提交; 行数>=500 且 进入全历史Top10且>=5次 或 近期修改>=3次):
+  src/lib/pipeline-runner.ts: 684 lines | 全历史 14x | 近期 4x
 
 [3] 债务与退场痕迹
-业务代码兼容/债务词命中: legacy: 2 hits (1 file) | FIXME: 1 hit (1 file) | HACK: 0 hits
-疑似零引用孤岛文件 Top 8: 无明显孤岛线索。
+业务代码兼容/债务词命中（仅作线索，需人工区分在役兼容与可删死代码）: legacy: 2 hits (1 files) | deprecated: 0 hits (0 files) | FIXME: 1 hits (1 files) | HACK: 0 hits (0 files) | TODO: 3 hits (2 files)
+疑似零引用孤岛文件 Top 8（仅作冷线索，需排除框架路由/动态加载/独立入口）:
+  无明显孤岛线索。
 
 [4] 测试真实度初筛
-跳过测试 (.skip / @skip): 0 处
-Mock/Stub 命中: 3/18 个测试文件（其中含真实 tmpdir IO: 9 个）
+跳过测试 (.skip / @skip): 0 处 (分布在 0 个测试文件)
+Mock/Stub 命中: 3/18 个测试文件（其中含真实 tmpdir IO: 9 个，纯逻辑/前端项目为 0 属正常）
 最近 30 次提交中改过业务代码的共 19 次，其中同步改动测试 14 次 (73.7%)
 ```
 
